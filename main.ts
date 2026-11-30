@@ -8,6 +8,7 @@ import {
 	TFile,
 	TFolder,
 	normalizePath,
+	type SettingDefinitionItem,
 } from "obsidian";
 
 interface FolderGraphSettings {
@@ -51,7 +52,10 @@ export default class FolderGraphPlugin extends Plugin {
 		this.addSettingTab(new FolderGraphSettingTab(this.app, this));
 	}
 
-	async loadSettings() { this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData()); }
+	async loadSettings() {
+		const data = (await this.loadData()) as Partial<FolderGraphSettings> | null;
+		this.settings = Object.assign({}, DEFAULT_SETTINGS, data);
+	}
 	async saveSettings() { await this.saveData(this.settings); }
 
 	isIndexNote(file: TFile): boolean {
@@ -67,9 +71,12 @@ export default class FolderGraphPlugin extends Plugin {
 	}
 	async getOrCreateIndexNote(folder: TFolder): Promise<TFile> {
 		const path = this.getIndexNotePath(folder);
-		let file = this.app.vault.getAbstractFileByPath(path);
-		if (!file) { const content = this.buildIndexNoteContent(folder); file = await this.app.vault.create(path, content); new Notice(`Created index note for: ${folder.name}`); }
-		return file as TFile;
+		const existing = this.app.vault.getAbstractFileByPath(path);
+		if (existing instanceof TFile) return existing;
+		if (existing) throw new Error(`Cannot create index note: ${path} already exists and is not a file.`);
+		const file = await this.app.vault.create(path, this.buildIndexNoteContent(folder));
+		new Notice(`Created index note for: ${folder.name}`);
+		return file;
 	}
 	buildIndexNoteContent(folder: TFolder): string {
 		const tag = this.settings.indexTag;
@@ -113,23 +120,21 @@ export default class FolderGraphPlugin extends Plugin {
 	async linkFolderContentsToIndex(folder: TFolder): Promise<number> {
 		const indexPath = this.getIndexNotePath(folder);
 		const indexFile = this.app.vault.getAbstractFileByPath(indexPath);
-		if (!indexFile) return 0;
+		if (!(indexFile instanceof TFile)) return 0;
 		let count = 0;
 		const notes = this.getNotesInFolder(folder).filter((f) => f.path !== indexPath);
 		for (const note of notes) {
 			if (await this.addBacklinkToNote(note, folder)) count++;
-			await this.addItemToIndex(indexFile as TFile, note.basename, "Notes");
+			await this.addItemToIndex(indexFile, note.basename, "Notes");
 		}
 		if (this.settings.linkCanvases) {
-			for (const canvas of this.getCanvasesInFolder(folder)) { await this.addCanvasLinkToIndex(indexFile as TFile, canvas); count++; }
+			for (const canvas of this.getCanvasesInFolder(folder)) { await this.addCanvasLinkToIndex(indexFile, canvas); count++; }
 		}
 		if (this.settings.linkSubfolders) {
 			for (const sub of this.getSubfolders(folder)) {
-				const subIndexPath = this.getIndexNotePath(sub);
-				let subIndex = this.app.vault.getAbstractFileByPath(subIndexPath);
-				if (!subIndex) subIndex = await this.getOrCreateIndexNote(sub);
-				await this.addBacklinkToNote(subIndex as TFile, folder);
-				await this.addItemToIndex(indexFile as TFile, (subIndex as TFile).basename, "Subfolders");
+				const subIndex = await this.getOrCreateIndexNote(sub);
+				await this.addBacklinkToNote(subIndex, folder);
+				await this.addItemToIndex(indexFile, subIndex.basename, "Subfolders");
 				count++;
 			}
 		}
@@ -175,19 +180,23 @@ export default class FolderGraphPlugin extends Plugin {
 		if (this.isIndexNote(file)) return;
 		const folder = file.parent;
 		if (!folder || folder.path === "/") return;
-		setTimeout(async () => {
-			const indexPath = this.getIndexNotePath(folder);
-			const indexFile = this.app.vault.getAbstractFileByPath(indexPath);
-			if (indexFile instanceof TFile) { await this.addBacklinkToNote(file, folder); await this.addItemToIndex(indexFile, file.basename, "Notes"); }
+		window.setTimeout(() => {
+			void (async () => {
+				const indexPath = this.getIndexNotePath(folder);
+				const indexFile = this.app.vault.getAbstractFileByPath(indexPath);
+				if (indexFile instanceof TFile) { await this.addBacklinkToNote(file, folder); await this.addItemToIndex(indexFile, file.basename, "Notes"); }
+			})();
 		}, 500);
 	}
 	async autoLinkNewCanvas(file: TFile) {
 		const folder = file.parent;
 		if (!folder || folder.path === "/") return;
-		setTimeout(async () => {
-			const indexPath = this.getIndexNotePath(folder);
-			const indexFile = this.app.vault.getAbstractFileByPath(indexPath);
-			if (indexFile instanceof TFile) await this.addCanvasLinkToIndex(indexFile, file);
+		window.setTimeout(() => {
+			void (async () => {
+				const indexPath = this.getIndexNotePath(folder);
+				const indexFile = this.app.vault.getAbstractFileByPath(indexPath);
+				if (indexFile instanceof TFile) await this.addCanvasLinkToIndex(indexFile, file);
+			})();
 		}, 500);
 	}
 	getAllFolders(): TFolder[] {
@@ -196,9 +205,9 @@ export default class FolderGraphPlugin extends Plugin {
 		recurse(this.app.vault.getRoot());
 		return folders;
 	}
-	getNotesInFolder(folder: TFolder): TFile[] { return folder.children.filter((f) => f instanceof TFile && (f as TFile).extension === "md") as TFile[]; }
-	getCanvasesInFolder(folder: TFolder): TFile[] { return folder.children.filter((f) => f instanceof TFile && (f as TFile).extension === "canvas") as TFile[]; }
-	getSubfolders(folder: TFolder): TFolder[] { return folder.children.filter((f) => f instanceof TFolder) as TFolder[]; }
+	getNotesInFolder(folder: TFolder): TFile[] { return folder.children.filter((f): f is TFile => f instanceof TFile && f.extension === "md"); }
+	getCanvasesInFolder(folder: TFolder): TFile[] { return folder.children.filter((f): f is TFile => f instanceof TFile && f.extension === "canvas"); }
+	getSubfolders(folder: TFolder): TFolder[] { return folder.children.filter((f): f is TFolder => f instanceof TFolder); }
 	getFolderStats() {
 		return this.getAllFolders().filter((f) => f.path !== "/").map((folder) => {
 			const indexPath = this.getIndexNotePath(folder);
@@ -244,12 +253,12 @@ class FolderGraphModal extends Modal {
 			stats.forEach((stat) => {
 				const row = tbody.createEl("tr");
 				const indent = "\xA0\xA0".repeat(Math.max(0, stat.depth - 1));
-				row.createEl("td").createEl("span", { cls: `fgm-color-swatch fgm-color-${stat.colorId}` });
+				row.createEl("td").createSpan({ cls: `fgm-color-swatch fgm-color-${stat.colorId}` });
 				row.createEl("td", { text: indent + stat.path, cls: "fgm-path" });
 				row.createEl("td", { text: String(stat.noteCount), cls: "fgm-center" });
 				row.createEl("td", { text: String(stat.canvasCount), cls: "fgm-center" });
 				row.createEl("td", { text: String(stat.subfolderCount), cls: "fgm-center" });
-				row.createEl("td", { cls: "fgm-center" }).createEl("span", { text: stat.hasIndex ? "✓" : "✗", cls: stat.hasIndex ? "fgm-ok" : "fgm-missing" });
+				row.createEl("td", { cls: "fgm-center" }).createSpan({ text: stat.hasIndex ? "✓" : "✗", cls: stat.hasIndex ? "fgm-ok" : "fgm-missing" });
 				const actionCell = row.createEl("td");
 				if (!stat.hasIndex) {
 					const btn = actionCell.createEl("button", { text: "Create", cls: "fgm-btn fgm-btn-xs" });
@@ -266,30 +275,78 @@ class FolderGraphModal extends Modal {
 	}
 	statCard(container: HTMLElement, value: string, label: string) {
 		const card = container.createDiv("fgm-stat-card");
-		card.createEl("div", { text: value, cls: "fgm-stat-value" });
-		card.createEl("div", { text: label, cls: "fgm-stat-label" });
+		card.createDiv({ text: value, cls: "fgm-stat-value" });
+		card.createDiv({ text: label, cls: "fgm-stat-label" });
 	}
 	onClose() { this.contentEl.empty(); }
+}
+
+const SETTING_TEXTS = {
+	backlinkProperty: { name: "Backlink property name", desc: "The inline property used to link notes back to their folder index" },
+	indexTag: { name: "Index note tag", desc: "Tag applied to all index notes (use in graph view group filters)" },
+	linkSubfolders: { name: "Link subfolders to parent", desc: "Each subfolder's index note gets an up:: link to its parent folder's index, connecting the clusters in graph view" },
+	linkCanvases: { name: "Link canvas files", desc: "Canvas files in a folder get listed in that folder's index note" },
+	autoLinkOnCreate: { name: "Auto-link new files", desc: "Automatically link newly created notes and canvases to their folder index" },
+	colorHeading: "Graph view color groups",
+	colorIntro: "Each folder index is tagged with folder-color-1 through folder-color-8 (assigned by folder name). To color them in graph view:",
+	colorSteps: [
+		'Open graph view → click the sliders icon → "Groups"',
+		"Add a group, set query to: tag:folder-color-1",
+		"Pick a color, repeat for folder-color-2 through folder-color-8",
+	],
+};
+
+function buildColorHelp(el: HTMLElement | DocumentFragment) {
+	el.createEl("p", { text: SETTING_TEXTS.colorIntro });
+	const ol = el.createEl("ol");
+	SETTING_TEXTS.colorSteps.forEach((step) => ol.createEl("li", { text: step }));
 }
 
 class FolderGraphSettingTab extends PluginSettingTab {
 	plugin: FolderGraphPlugin;
 	constructor(app: App, plugin: FolderGraphPlugin) { super(app, plugin); this.plugin = plugin; }
+
+	// Obsidian 1.13+: declarative settings (shows up in settings search).
+	getSettingDefinitions(): SettingDefinitionItem[] {
+		const t = SETTING_TEXTS;
+		return [
+			{ ...t.backlinkProperty, control: { type: "text", key: "backlinkProperty", placeholder: "up", defaultValue: DEFAULT_SETTINGS.backlinkProperty } },
+			{ ...t.indexTag, control: { type: "text", key: "indexTag", placeholder: "folder-index", defaultValue: DEFAULT_SETTINGS.indexTag } },
+			{ ...t.linkSubfolders, control: { type: "toggle", key: "linkSubfolders", defaultValue: DEFAULT_SETTINGS.linkSubfolders } },
+			{ ...t.linkCanvases, control: { type: "toggle", key: "linkCanvases", defaultValue: DEFAULT_SETTINGS.linkCanvases } },
+			{ ...t.autoLinkOnCreate, control: { type: "toggle", key: "autoLinkOnCreate", defaultValue: DEFAULT_SETTINGS.autoLinkOnCreate } },
+			{
+				type: "group",
+				heading: t.colorHeading,
+				items: [{ name: "How to color folder clusters", desc: createFragment((frag) => buildColorHelp(frag)), aliases: ["color", "graph", "groups"] }],
+			},
+		];
+	}
+
+	getControlValue(key: string): unknown {
+		return this.plugin.settings[key as keyof FolderGraphSettings];
+	}
+
+	async setControlValue(key: string, value: unknown): Promise<void> {
+		const settings = this.plugin.settings as unknown as Record<string, unknown>;
+		const fallback = (DEFAULT_SETTINGS as unknown as Record<string, unknown>)[key];
+		// Empty text falls back to the default, as before.
+		settings[key] = typeof fallback === "string" && !value ? fallback : value;
+		await this.plugin.saveSettings();
+	}
+
+	// Fallback for Obsidian versions older than 1.13.
 	display(): void {
 		const { containerEl } = this;
+		const t = SETTING_TEXTS;
+		const s = this.plugin.settings;
 		containerEl.empty();
-		containerEl.createEl("h2", { text: "Folder Graph Organizer" });
-		new Setting(containerEl).setName("Backlink property name").setDesc("The inline property used to link notes back to their folder index").addText((text) => text.setPlaceholder("up").setValue(this.plugin.settings.backlinkProperty).onChange(async (value) => { this.plugin.settings.backlinkProperty = value || "up"; await this.plugin.saveSettings(); }));
-		new Setting(containerEl).setName("Index note tag").setDesc("Tag applied to all index notes (use in Graph View group filters)").addText((text) => text.setPlaceholder("folder-index").setValue(this.plugin.settings.indexTag).onChange(async (value) => { this.plugin.settings.indexTag = value || "folder-index"; await this.plugin.saveSettings(); }));
-		new Setting(containerEl).setName("Link subfolders to parent").setDesc("Each subfolder's index note gets an up:: link to its parent folder's index, connecting the clusters in graph view").addToggle((toggle) => toggle.setValue(this.plugin.settings.linkSubfolders).onChange(async (value) => { this.plugin.settings.linkSubfolders = value; await this.plugin.saveSettings(); }));
-		new Setting(containerEl).setName("Link canvas files").setDesc("Canvas files in a folder get listed in that folder's index note").addToggle((toggle) => toggle.setValue(this.plugin.settings.linkCanvases).onChange(async (value) => { this.plugin.settings.linkCanvases = value; await this.plugin.saveSettings(); }));
-		new Setting(containerEl).setName("Auto-link new files").setDesc("Automatically link newly created notes and canvases to their folder index").addToggle((toggle) => toggle.setValue(this.plugin.settings.autoLinkOnCreate).onChange(async (value) => { this.plugin.settings.autoLinkOnCreate = value; await this.plugin.saveSettings(); }));
-		containerEl.createEl("h3", { text: "Graph View Color Groups" });
-		const info = containerEl.createDiv("fgm-settings-info");
-		info.createEl("p", { text: "Each folder index is tagged with folder-color-1 through folder-color-8 (assigned by folder name). To color them in Graph View:" });
-		const ol = info.createEl("ol");
-		ol.createEl("li", { text: 'Open Graph View → click the sliders icon → "Groups"' });
-		ol.createEl("li", { text: "Add a group, set query to: tag:folder-color-1" });
-		ol.createEl("li", { text: "Pick a color, repeat for folder-color-2 through folder-color-8" });
+		new Setting(containerEl).setName(t.backlinkProperty.name).setDesc(t.backlinkProperty.desc).addText((text) => text.setPlaceholder("up").setValue(s.backlinkProperty).onChange(async (value) => { await this.setControlValue("backlinkProperty", value); }));
+		new Setting(containerEl).setName(t.indexTag.name).setDesc(t.indexTag.desc).addText((text) => text.setPlaceholder("folder-index").setValue(s.indexTag).onChange(async (value) => { await this.setControlValue("indexTag", value); }));
+		new Setting(containerEl).setName(t.linkSubfolders.name).setDesc(t.linkSubfolders.desc).addToggle((toggle) => toggle.setValue(s.linkSubfolders).onChange(async (value) => { await this.setControlValue("linkSubfolders", value); }));
+		new Setting(containerEl).setName(t.linkCanvases.name).setDesc(t.linkCanvases.desc).addToggle((toggle) => toggle.setValue(s.linkCanvases).onChange(async (value) => { await this.setControlValue("linkCanvases", value); }));
+		new Setting(containerEl).setName(t.autoLinkOnCreate.name).setDesc(t.autoLinkOnCreate.desc).addToggle((toggle) => toggle.setValue(s.autoLinkOnCreate).onChange(async (value) => { await this.setControlValue("autoLinkOnCreate", value); }));
+		new Setting(containerEl).setName(t.colorHeading).setHeading();
+		buildColorHelp(containerEl.createDiv("fgm-settings-info"));
 	}
 }
